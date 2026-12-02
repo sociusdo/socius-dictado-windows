@@ -32,7 +32,8 @@ class Orb(QWidget):
         self._press_global = None
         self._moved = False
         # The Socius mark (the Ü) shown as the orb face — brand always present.
-        self._mark = QPixmap(paths.app_icon())
+        # (The app/window/tray icon is a microphone; the orb keeps the Ü.)
+        self._mark = QPixmap(paths.mark())
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint

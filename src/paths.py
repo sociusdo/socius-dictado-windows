@@ -15,7 +15,13 @@ def resource_path(rel: str) -> str:
 
 
 def app_icon() -> str:
+    # App / window / tray / .exe icon: the microphone.
     return resource_path("assets/icon.png")
+
+
+def mark() -> str:
+    # The Socius Ü mark, used only inside the floating orb.
+    return resource_path("assets/mark.png")
 
 
 def app_dir() -> Path:
