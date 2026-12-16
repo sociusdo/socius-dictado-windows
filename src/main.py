@@ -16,7 +16,7 @@ sys.excepthook = lambda t, v, tb: logging.getLogger("crash").error("unhandled", 
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QAction
-from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QMessageBox
+from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 
 import config
 import theme
@@ -75,15 +75,13 @@ def main() -> int:
 
     # Needs-key prompt
     def on_need_key():
-        QMessageBox.information(window, "Falta la API key",
-                                "Agrega tu API key de OpenAI en Ajustes para poder dictar.")
         window.show_settings()
     ctrl.need_key_signal.connect(on_need_key)
 
     # Global hotkeys (callbacks come from another thread -> emit signals)
     ctrl.trigger_toggle_window.connect(lambda: orb.setVisible(not orb.isVisible()))
     hk = HotKeys()
-    hk.reload(on_dictate=lambda: ctrl.trigger_primary.emit(),
+    hk.reload(on_dictate=lambda: ctrl.trigger_hotkey.emit(),
               on_toggle=lambda: ctrl.trigger_toggle_window.emit())
     app.aboutToQuit.connect(hk.clear)
 

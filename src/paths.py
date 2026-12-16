@@ -43,6 +43,13 @@ def debug_log() -> Path:
     return app_dir() / "debug.log"
 
 
+def audio_dir() -> Path:
+    """Los audios sin transcribir viven aquí para no perderlos."""
+    d = app_dir() / "audios"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def temp_dir() -> Path:
     d = app_dir() / "tmp"
     d.mkdir(parents=True, exist_ok=True)

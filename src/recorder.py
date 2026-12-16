@@ -57,7 +57,7 @@ class Recorder:
         if not self._frames:
             return None
         data = np.concatenate(self._frames, axis=0)
-        out = paths.temp_dir() / f"rec-{int(time.time())}.wav"
+        out = paths.audio_dir() / f"rec-{int(time.time() * 1000)}.wav"
         with wave.open(str(out), "wb") as w:
             w.setnchannels(CHANNELS)
             w.setsampwidth(2)            # int16

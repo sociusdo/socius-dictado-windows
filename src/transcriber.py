@@ -25,6 +25,17 @@ class TranscribeError(Exception):
     pass
 
 
+def _explain(code: int, body: str) -> str:
+    if "insufficient_quota" in body:
+        return ("Tu cuenta de la API de OpenAI no tiene saldo. Agrega crédito en "
+                "platform.openai.com (Billing) y dale Procesar.")
+    if code == 401:
+        return "OpenAI rechazó la API key. Revísala en Ajustes."
+    if code == 429:
+        return f"OpenAI respondió 429 (límite o saldo). Revisa Billing en platform.openai.com. {body[:300]}"
+    return f"OpenAI respondió {code}: {body[:300]}"
+
+
 def _dictionary_prompt() -> str | None:
     raw = config.get("dictionary") or ""
     terms = [t.strip() for t in raw.replace(",", "\n").splitlines() if t.strip()]
@@ -64,6 +75,7 @@ def _post_once(wav_path: str, key: str, model: str, mime: str | None = None) -> 
     if os.path.splitext(upload_name)[1].lower() == ".opus":
         upload_name = os.path.splitext(upload_name)[0] + ".ogg"
 
+    last = "No se pudo transcribir tras varios intentos"
     for attempt in range(6):
         try:
             with open(wav_path, "rb") as fh:
@@ -73,18 +85,21 @@ def _post_once(wav_path: str, key: str, model: str, mime: str | None = None) -> 
                     headers={"Authorization": f"Bearer {key}"},
                     data=data, files=files, timeout=300,
                 )
-            if resp.status_code in (429,) or resp.status_code >= 500:
+            code = resp.status_code
+            if (code == 429 and "insufficient_quota" not in resp.text) or code >= 500:
+                last = _explain(code, resp.text)
                 time.sleep(min(20.0, 2 ** attempt + 0.25))
                 continue
             if not (200 <= resp.status_code < 300):
-                raise TranscribeError(f"OpenAI {resp.status_code}: {resp.text[:300]}")
+                raise TranscribeError(_explain(code, resp.text))
             text = resp.text.strip()
             if not text:
                 raise TranscribeError("Transcripción vacía")
             return text
-        except requests.RequestException:
+        except requests.RequestException as e:
+            last = f"No se pudo conectar con OpenAI. Revisa tu internet. ({type(e).__name__})"
             time.sleep(min(20.0, 2 ** attempt + 0.25))
-    raise TranscribeError("No se pudo transcribir tras varios intentos")
+    raise TranscribeError(last)
 
 
 def _read_wav(path: str):

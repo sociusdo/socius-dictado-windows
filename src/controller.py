@@ -36,6 +36,8 @@ class Controller(QObject):
     # emitted from the hotkey thread; connected queued -> runs on main thread
     trigger_primary = pyqtSignal()
     trigger_toggle_window = pyqtSignal()
+    trigger_hotkey = pyqtSignal()
+    processed = pyqtSignal(str)          # terminó un "Procesar" desde la ventana
     need_key_signal = pyqtSignal()
 
     def __init__(self, store: store_mod.Store) -> None:
@@ -43,13 +45,14 @@ class Controller(QObject):
         self.store = store
         self._state = IDLE
         self.last_transcript = ""
-        self._last_wav: str | None = None
-        self._last_duration = 0.0
+        self._run = 0                    # descarta resultados de intentos cancelados
+        self.processing: set[str] = set()
+        self._current_id = ""
         self._recording_started = 0.0
-        self._cancelled = False
         self.open_window = None   # set by main: callable to open the window
         self.recorder = Recorder(on_level=lambda lv: self.level_changed.emit(lv))
         self.trigger_primary.connect(self.primary_tap)
+        self.trigger_hotkey.connect(self.hotkey_toggle)
 
     @property
     def state(self) -> str:
@@ -59,13 +62,24 @@ class Controller(QObject):
         self._state = s
         self.state_changed.emit(s)
 
-    # ---- primary action (orb click / dictate hotkey) ----
+    # ---- primary action (orb click) ----
     def primary_tap(self) -> None:
-        if self._state in (IDLE, DONE, COPIED_ONLY, ERROR):
+        if self._state in (IDLE, DONE, COPIED_ONLY, ERROR, NEEDS_KEY):
             self._begin()
         elif self._state == RECORDING:
             self._finish_and_transcribe()
-        # transcribing / needs_key: ignore
+
+    # ---- dictate hotkey: empieza, termina o cancela. Nunca abre la ventana. ----
+    def hotkey_toggle(self) -> None:
+        if self._state == TRANSCRIBING:
+            self.cancel()
+        elif self._state == RECORDING:
+            self._finish_and_transcribe()
+        elif not config.has_api_key():
+            self._set_state(NEEDS_KEY)
+            self._flash_back(2.5)
+        else:
+            self._begin()
 
     def _begin(self) -> None:
         if not config.has_api_key():
@@ -75,57 +89,88 @@ class Controller(QObject):
         try:
             self.recorder.start()
             self._recording_started = time.time()
-            self._cancelled = False
             self._beep(880)
             self._set_state(RECORDING)
         except Exception as e:
             log.exception("recorder start failed")
             self.last_error = str(e)
             self._set_state(ERROR)
+            self._flash_back()
 
     def _finish_and_transcribe(self) -> None:
         wav = self.recorder.stop()
-        self._last_duration = time.time() - self._recording_started
-        log.info("recording stopped: %.1fs wav=%s", self._last_duration, wav)
+        duration = time.time() - self._recording_started
+        log.info("recording stopped: %.1fs wav=%s", duration, wav)
         self._beep(660)
         if not wav:
             self._set_state(IDLE)
             return
-        self._last_wav = wav
-        self._run_transcription(wav, save=True)
-
-    def _run_transcription(self, wav: str, save: bool) -> None:
+        # Primero queda en el historial; solo después se intenta transcribir.
+        item_id = self.store.add_pending(wav, duration, config.get("model"))
+        self.history_changed.emit()
+        self._run += 1
+        self._current_id = item_id
+        self.processing.add(item_id)     # "Procesar" queda bloqueado mientras tanto
         self._set_state(TRANSCRIBING)
-        self._cancelled = False
-        threading.Thread(target=self._worker, args=(wav, save), daemon=True).start()
+        threading.Thread(target=self._worker, args=(item_id, wav, self._run), daemon=True).start()
 
-    def _worker(self, wav: str, save: bool) -> None:
+    def _worker(self, item_id: str, wav: str, run: int) -> None:
+        try:
+            text = self._transcribe_and_save(item_id, wav, lambda: run != self._run)
+        except Exception as e:
+            if run == self._run:
+                self.last_error = str(e)
+                self._set_state(ERROR)
+                self._flash_back()
+            return
+        finally:
+            self.processing.discard(item_id)
+            self.processed.emit(item_id)
+        if text is not None:
+            self._deliver(text)
+
+    def _transcribe_and_save(self, item_id: str, wav: str, cancelled) -> str | None:
         try:
             raw = transcribe(wav)
-            if self._cancelled:
-                return
-            mode = config.get("ai_mode") or "none"
-            text = ai.apply_mode(mode, raw)
-            if self._cancelled:
-                return
-            self.last_transcript = text
-            if save:
-                item_id = self.store.add(text, self._last_duration, config.get("model"))
-                self.history_changed.emit()
-                threading.Thread(target=self._title_worker, args=(item_id, text), daemon=True).start()
-            self._deliver(text)
-        except TranscribeError as e:
-            log.error("transcribe failed: %s", e)
-            if not self._cancelled:
-                self.last_error = str(e)
-                self._set_state(ERROR)
-                self._flash_back()
+            if cancelled():
+                return None
+            text = ai.apply_mode(config.get("ai_mode") or "none", raw)
+            if cancelled():
+                return None
         except Exception as e:
-            log.exception("worker failed")
-            if not self._cancelled:
-                self.last_error = str(e)
-                self._set_state(ERROR)
-                self._flash_back()
+            if isinstance(e, TranscribeError):
+                log.error("transcribe failed: %s", e)
+            else:
+                log.exception("worker failed")
+            if not cancelled():
+                self.store.fail(item_id, str(e))
+                self.history_changed.emit()
+            raise
+        self.last_transcript = text
+        self.store.complete(item_id, text)
+        self.history_changed.emit()
+        threading.Thread(target=self._title_worker, args=(item_id, text), daemon=True).start()
+        return text
+
+    def process(self, item_id: str) -> None:
+        """Botón "Procesar": reintenta con el audio guardado, sin pegar."""
+        item = self.store.get(item_id)
+        if item is None or not item.is_pending or item_id in self.processing:
+            return
+        self.processing.add(item_id)
+
+        def go():
+            try:
+                self._transcribe_and_save(item_id, item.audio_path, lambda: False)
+                if self._state == ERROR:
+                    self._set_state(IDLE)
+            except Exception:
+                pass      # el motivo ya quedó guardado en el item
+            finally:
+                self.processing.discard(item_id)
+                self.processed.emit(item_id)
+
+        threading.Thread(target=go, daemon=True).start()
 
     def _title_worker(self, item_id: str, text: str) -> None:
         t = ai.make_title(text)
@@ -139,10 +184,10 @@ class Controller(QObject):
         self._set_state(DONE if ok else COPIED_ONLY)
         self._flash_back()
 
-    def _flash_back(self) -> None:
+    def _flash_back(self, seconds: float = 1.0) -> None:
         def go():
-            time.sleep(1.0)
-            if self._state in (DONE, COPIED_ONLY, ERROR):
+            time.sleep(seconds)
+            if self._state in (DONE, COPIED_ONLY, ERROR, NEEDS_KEY):
                 self._set_state(IDLE)
         threading.Thread(target=go, daemon=True).start()
 
@@ -154,14 +199,14 @@ class Controller(QObject):
             self.open_window()
 
     def cancel(self) -> None:
-        self._cancelled = True
         if self.recorder.is_recording:
             self.recorder.cancel()
+        elif self._state == TRANSCRIBING:
+            self._run += 1
+            self.processing.discard(self._current_id)
+            self.store.fail(self._current_id, "Cancelaste la transcripción.")
+            self.history_changed.emit()
         self._set_state(IDLE)
-
-    def retry(self) -> None:
-        if self._last_wav:
-            self._run_transcription(self._last_wav, save=False)
 
     # ---- helpers ----
     def _beep(self, freq: int) -> None:

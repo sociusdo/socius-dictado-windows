@@ -195,7 +195,7 @@ class Orb(QWidget):
             return QColor(theme.RECORDING)
         if s == C.DONE:
             return QColor(theme.SUCCESS)
-        if s == C.COPIED_ONLY:
+        if s in (C.COPIED_ONLY, C.NEEDS_KEY):
             return QColor(theme.WARNING)
         if s == C.ERROR:
             return QColor(theme.RECORDING)
@@ -207,7 +207,7 @@ class Orb(QWidget):
             return QColor(theme.RECORDING)
         if s == C.DONE:
             return QColor(theme.SUCCESS)
-        if s == C.COPIED_ONLY:
+        if s in (C.COPIED_ONLY, C.NEEDS_KEY):
             return QColor(theme.WARNING)
         if s == C.ERROR:
             return QColor(theme.RECORDING)
@@ -255,7 +255,7 @@ class Orb(QWidget):
 
         # State ring.
         rc = self._ring_color()
-        is_feedback = self.ctrl.state in (C.DONE, C.COPIED_ONLY, C.ERROR, C.RECORDING)
+        is_feedback = self.ctrl.state in (C.DONE, C.COPIED_ONLY, C.ERROR, C.NEEDS_KEY, C.RECORDING)
         p.setPen(QPen(rc, 3 if is_feedback else 1.5))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(rect.adjusted(1.5, 1.5, -1.5, -1.5))
@@ -275,7 +275,8 @@ class Orb(QWidget):
         s = self.ctrl.state
         spec = {C.DONE: ("check", QColor(theme.SUCCESS)),
                 C.COPIED_ONLY: ("copy", QColor(theme.WARNING)),
-                C.ERROR: ("bang", QColor(theme.RECORDING))}.get(s)
+                C.ERROR: ("bang", QColor(theme.RECORDING)),
+                C.NEEDS_KEY: ("bang", QColor(theme.WARNING))}.get(s)
         if not spec:
             return
         kind, color = spec

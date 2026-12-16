@@ -11,7 +11,8 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QWidget, QTabWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem,
     QLineEdit, QTextEdit, QPushButton, QLabel, QComboBox, QPlainTextEdit,
-    QCheckBox, QFormLayout, QFileDialog, QSplitter, QApplication, QDialog)
+    QCheckBox, QFormLayout, QFileDialog, QSplitter, QApplication, QDialog,
+    QStackedWidget)
 
 import ai
 import config
@@ -113,7 +114,8 @@ class MainWindow(QTabWidget):
         self.quit_app = quit_app
         self.setWindowTitle("Socius Dictado")
         self.resize(760, 560)
-        self.history = HistoryTab(store)
+        self.setMinimumSize(680, 500)     # más angosto se cortaban los botones
+        self.history = HistoryTab(store, ctrl)
         self.files = FilesTab(store, ctrl)
         self.settings = SettingsTab(store, quit_app)
         self.addTab(self.history, "Historial")
@@ -303,14 +305,64 @@ class VersionsDialog(QDialog):
             self.accept()
 
 
+class PendingPane(QWidget):
+    """Un audio guardado que todavía no se pudo transcribir."""
+    deleted = pyqtSignal()
+
+    def __init__(self, store: store_mod.Store, ctrl):
+        super().__init__()
+        self.store = store
+        self.ctrl = ctrl
+        self._id: str | None = None
+
+        v = QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("Audio sin procesar"); title.setStyleSheet("font-size:16px; font-weight:600;")
+        self.meta = QLabel(""); self.meta.setStyleSheet("color:#888; font-size:11px;")
+        info = QLabel("Tu audio está guardado en esta PC. No se pierde hasta que lo proceses o lo borres.")
+        self.error = QLabel(""); self.error.setStyleSheet("color:#b26a00;")
+        self.error.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        for label in (title, self.meta, info, self.error):
+            label.setWordWrap(True); v.addWidget(label)
+
+        row = QHBoxLayout()
+        self.process_btn = QPushButton("Procesar"); self.process_btn.setProperty("accent", "true")
+        self.process_btn.clicked.connect(self._process)
+        delete = QPushButton("Borrar"); delete.clicked.connect(self._delete)
+        row.addWidget(self.process_btn); row.addStretch(1); row.addWidget(delete)
+        v.addLayout(row)
+        v.addStretch(1)
+
+    def load(self, item: store_mod.Item):
+        self._id = item.id
+        self.meta.setText(f"{item.date_display()} · {item.duration_display()}")
+        self.error.setText(item.error or "")
+        busy = item.id in self.ctrl.processing
+        self.process_btn.setEnabled(not busy)
+        self.process_btn.setText("Procesando…" if busy else "Procesar")
+
+    def _process(self):
+        if self._id:
+            self.ctrl.process(self._id)
+            item = self.store.get(self._id)
+            if item:
+                self.load(item)
+
+    def _delete(self):
+        if self._id:
+            self.store.delete(self._id)
+            self._id = None
+            self.deleted.emit()
+
+
 # --------------------------------------------------------------------------- #
 # Historial
 # --------------------------------------------------------------------------- #
 
 class HistoryTab(QWidget):
-    def __init__(self, store: store_mod.Store):
+    def __init__(self, store: store_mod.Store, ctrl):
         super().__init__()
         self.store = store
+        self.ctrl = ctrl
         root = QVBoxLayout(self)
 
         bar = QHBoxLayout()
@@ -328,7 +380,13 @@ class HistoryTab(QWidget):
         self.list.currentItemChanged.connect(self._select)
         self.editor = TranscriptEditor(store, show_delete=True)
         self.editor.deleted.connect(self.refresh)
-        split.addWidget(self.list); split.addWidget(self.editor)
+        self.pending = PendingPane(store, ctrl)
+        self.pending.deleted.connect(self.refresh)
+        ctrl.processed.connect(lambda _id: self.refresh())
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.editor); self.stack.addWidget(self.pending)
+        split.addWidget(self.list); split.addWidget(self.stack)
+        split.setChildrenCollapsible(False)
         split.setSizes([320, 440])
         root.addWidget(split, 1)
 
@@ -339,22 +397,41 @@ class HistoryTab(QWidget):
         return [i for i in self.store.items if not q or q in i.text.lower()]
 
     def refresh(self):
+        current = self.list.currentItem()
+        current_id = current.data(Qt.ItemDataRole.UserRole) if current else None
+        checked = self._checked_ids()
         self.list.blockSignals(True)
         self.list.clear()
         for it in self._filtered():
-            li = QListWidgetItem(f"{it.title}\n{it.text[:60]}\n{it.date_display()} · "
-                                 f"{it.duration_display()} · {it.words} palabras")
+            preview = "Ábrelo y dale Procesar" if it.is_pending else it.text[:60]
+            words = "" if it.is_pending else f" · {it.words} palabras"
+            li = QListWidgetItem(f"{it.title}\n{preview}\n{it.date_display()} · "
+                                 f"{it.duration_display()}{words}")
             li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            li.setCheckState(Qt.CheckState.Unchecked)
+            li.setCheckState(Qt.CheckState.Checked if it.id in checked else Qt.CheckState.Unchecked)
             li.setData(Qt.ItemDataRole.UserRole, it.id)
             self.list.addItem(li)
+            if it.id == current_id:
+                self.list.setCurrentItem(li)
         self.list.blockSignals(False)
-        if not self.store.items:
-            self.editor.clear()
+        self._show(self.list.currentItem())
 
     def _select(self, cur, _prev=None):
-        if cur:
-            self.editor.load(cur.data(Qt.ItemDataRole.UserRole))
+        self._show(cur)
+
+    def _show(self, cur):
+        item = self.store.get(cur.data(Qt.ItemDataRole.UserRole)) if cur else None
+        if item is None:
+            self.editor.clear()
+            self.stack.setCurrentWidget(self.editor)
+        elif item.is_pending:
+            self.editor.clear()
+            self.pending.load(item)
+            self.stack.setCurrentWidget(self.pending)
+        else:
+            if self.editor._id != item.id:      # no recargar mientras se escribe
+                self.editor.load(item.id)
+            self.stack.setCurrentWidget(self.editor)
 
     def _checked_ids(self) -> set[str]:
         ids = set()
@@ -380,7 +457,7 @@ class HistoryTab(QWidget):
             return
         md = "\n---\n\n".join(
             f"## {it.title}\n{it.date_display()} · {it.duration_display()} · {it.words} palabras\n\n{it.text}\n"
-            for it in self.store.items)
+            for it in self.store.items if not it.is_pending)
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(md)
@@ -636,7 +713,7 @@ class SettingsTab(QWidget):
         form.addRow("", quit_btn)
 
     def refresh_usage(self):
-        items = self.store.items
+        items = [i for i in self.store.items if not i.is_pending]
         mins = sum(i.duration for i in items) / 60.0
         cost = sum((i.duration / 60.0) * (0.003 if "mini" in i.model else 0.006) for i in items)
         self.usage.setText(f"{len(items)} dictados · {mins:.1f} min · ≈${cost:.3f}")
